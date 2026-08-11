@@ -149,7 +149,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ matrix.service }}:${{ github.sha }}
           format: sarif
@@ -167,7 +167,7 @@ jobs:
       # Separate gating step: the SARIF upload above is for visibility, this
       # is what actually fails the build on a fixable CRITICAL.
       - name: Fail on critical vulnerabilities
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ matrix.service }}:${{ github.sha }}
           format: table
