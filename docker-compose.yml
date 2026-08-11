@@ -1,0 +1,67 @@
+# Local development stack. Mirrors the Kubernetes topology (gateway -> catalog,
+# orders) so behaviour you see here matches what runs in EKS.
+services:
+  catalog:
+    build:
+      context: ./services/catalog
+      args:
+        SERVICE_VERSION: local
+    environment:
+      LOG_LEVEL: INFO
+    ports:
+      - "8001:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  orders:
+    build:
+      context: ./services/orders
+      args:
+        SERVICE_VERSION: local
+    environment:
+      CATALOG_URL: http://catalog:8000
+      LOG_LEVEL: INFO
+    depends_on:
+      catalog:
+        condition: service_healthy
+    ports:
+      - "8002:8000"
+
+  gateway:
+    build:
+      context: ./services/gateway
+      args:
+        SERVICE_VERSION: local
+    environment:
+      CATALOG_URL: http://catalog:8000
+      ORDERS_URL: http://orders:8000
+      LOG_LEVEL: INFO
+    depends_on:
+      - catalog
+      - orders
+    ports:
+      - "8080:8000"
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+    volumes:
+      - ./monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/ds.yml:ro
+      - ./monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/services.json:ro
+      - ./monitoring/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/dash.yml:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus

@@ -1,0 +1,31 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shopdemo-dev
+
+resources:
+  - ../../base
+
+namePrefix: ""
+
+# Local kind cluster: single replica each, no ALB ingress.
+patches:
+  - path: replicas.yaml
+    target:
+      kind: Deployment
+  - target:
+      kind: Ingress
+      name: shopdemo
+    patch: |
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: shopdemo
+
+images:
+  - name: gateway
+    newTag: dev
+  - name: catalog
+    newTag: dev
+  - name: orders
+    newTag: dev

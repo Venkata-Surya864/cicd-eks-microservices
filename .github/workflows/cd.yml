@@ -1,0 +1,172 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Existing image tag to deploy (defaults to current SHA). Use this to roll forward to a known-good build.'
+        required: false
+        type: string
+
+# Never run two deploys against the same cluster at once. cancel-in-progress is
+# false on purpose: interrupting a half-applied rollout is worse than queuing.
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # required for AWS OIDC federation
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+  NAMESPACE: shopdemo
+  IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+
+jobs:
+  push-images:
+    runs-on: ubuntu-latest
+    outputs:
+      registry: ${{ steps.login-ecr.outputs.registry }}
+    strategy:
+      matrix:
+        service: [gateway, catalog, orders]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/shopdemo-${{ matrix.service }}:${{ env.IMAGE_TAG }}
+          build-args: SERVICE_VERSION=${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    needs: push-images
+    runs-on: ubuntu-latest
+    # Attach a GitHub Environment with required reviewers to gate this on a
+    # human approval before it touches production.
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install kustomize
+        run: |
+          curl -sSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.5.0/kustomize_v5.5.0_linux_amd64.tar.gz" \
+            | tar xz -C /usr/local/bin
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+
+      - name: Record current images for rollback
+        id: current
+        run: |
+          # Capture what is running now so a failed rollout can be reverted to
+          # an exact tag rather than relying on `rollout undo` history depth.
+          for svc in gateway catalog orders; do
+            img=$(kubectl -n "$NAMESPACE" get deploy "$svc" \
+              -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || echo "none")
+            echo "${svc}_image=${img}" >> "$GITHUB_OUTPUT"
+            echo "current $svc = $img"
+          done
+
+      - name: Set image tags in the prod overlay
+        working-directory: k8s/overlays/prod
+        run: |
+          for svc in gateway catalog orders; do
+            kustomize edit set image \
+              "${svc}=${{ needs.push-images.outputs.registry }}/shopdemo-${svc}:${IMAGE_TAG}"
+          done
+          kustomize build . > /tmp/manifests.yaml
+          grep -E '^\s+image:' /tmp/manifests.yaml
+
+      - name: Apply manifests
+        run: kubectl apply -f /tmp/manifests.yaml
+
+      - name: Wait for rollout
+        id: rollout
+        run: |
+          set -e
+          for svc in catalog orders gateway; do
+            echo "::group::rollout $svc"
+            kubectl -n "$NAMESPACE" rollout status "deploy/$svc" --timeout=5m
+            echo "::endgroup::"
+          done
+
+      - name: Smoke test through the gateway
+        id: smoke
+        run: |
+          set -e
+          # Port-forward rather than depending on public ALB DNS having
+          # propagated; this tests the in-cluster path deterministically.
+          kubectl -n "$NAMESPACE" port-forward svc/gateway 8080:8000 &
+          PF_PID=$!
+          trap 'kill $PF_PID 2>/dev/null || true' EXIT
+          sleep 5
+
+          echo "--- /status ---"
+          status=$(curl -fsS --retry 5 --retry-delay 3 --retry-all-errors http://127.0.0.1:8080/status)
+          echo "$status"
+          echo "$status" | grep -q '"healthy":true'
+
+          echo "--- deployed version matches the commit ---"
+          echo "$status" | grep -q "\"version\":\"${IMAGE_TAG}\""
+
+          echo "--- end-to-end order flow ---"
+          products=$(curl -fsS http://127.0.0.1:8080/api/products)
+          pid=$(echo "$products" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+          order=$(curl -fsS -X POST http://127.0.0.1:8080/api/orders \
+            -H 'content-type: application/json' \
+            -d "{\"product_id\":\"$pid\",\"quantity\":1}")
+          echo "$order"
+          echo "$order" | grep -q '"status":"confirmed"'
+
+      - name: Roll back on failure
+        if: failure() && steps.rollout.outcome != 'skipped'
+        run: |
+          echo "::error::Deploy failed verification — reverting to previous images."
+          for svc in gateway catalog orders; do
+            prev=$(echo '${{ toJSON(steps.current.outputs) }}' \
+              | python3 -c "import json,sys;print(json.load(sys.stdin).get('${svc}_image','none'))")
+            if [ "$prev" != "none" ] && [ -n "$prev" ]; then
+              kubectl -n "$NAMESPACE" set image "deploy/$svc" "$svc=$prev" --record=false
+            fi
+          done
+          for svc in gateway catalog orders; do
+            kubectl -n "$NAMESPACE" rollout status "deploy/$svc" --timeout=5m || true
+          done
+          exit 1
+
+      - name: Deployment summary
+        if: success()
+        run: |
+          {
+            echo "### Deployed \`${IMAGE_TAG}\` to \`${CLUSTER_NAME}\`"
+            echo ""
+            kubectl -n "$NAMESPACE" get deploy -o wide
+          } >> "$GITHUB_STEP_SUMMARY"
