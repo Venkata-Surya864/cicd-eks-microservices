@@ -21,7 +21,7 @@ resource "aws_ecr_lifecycle_policy" "service" {
     rules = [{
       rulePriority = 1
       description  = "Keep the 20 most recent images; untagged images expire in 1 day."
-      selection    = {
+      selection = {
         tagStatus   = "any"
         countType   = "imageCountMoreThan"
         countNumber = 20
